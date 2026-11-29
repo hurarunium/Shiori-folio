@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "shiori-server"
-version = "7.0.1"
+version = "7.0.2"
 dependencies = [
  "chrono",
  "claude_stats",
