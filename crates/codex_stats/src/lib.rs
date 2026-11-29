@@ -1,5 +1,6 @@
 //! Codexの利用統計(詩織Ver7.0.2)。各PCのCodexの履歴(`~/.codex/sessions/`と`archived_sessions/`の
-//! `*.jsonl`)を差分で読み、端末(ホスト名)別の台帳を作る。サーバーは端末の差分を受け取り、全端末を合算する。
+//! `*.jsonl`と、圧縮された`*.jsonl.zst`)を差分で読み、端末(ホスト名)別の台帳を作る。
+//! サーバーは端末の差分を受け取り、全端末を合算する。
 //! 形は`claude_stats`にそろえるが、トークンの意味が違うので、台帳も集計も分ける。
 //!
 //! 履歴の使う行(2026-11-27、MacのCLI 0.167・0.171で確認)。
@@ -9,6 +10,9 @@
 //!   `cached_input_tokens`は入力の内数、`reasoning_output_tokens`は出力の内数。
 //! - `event_msg`/`item_completed`: `UserMessage`・`AgentMessage`の発言。`item.id`で重複を除く。
 //! - `event_msg`/`token_count`: レート制限の使用率と、コンテキスト窓の大きさ。
+//!
+//! Codexは古い履歴を`*.jsonl.zst`へ圧縮する(2026-11-29、Windowsで確認。中身の形は同じ)。圧縮ファイルは
+//! 途中から読めないので、新しいか大きさが変わったときに、最初から読む。記録はIDで重複を除く。
 //!
 //! サブエージェントの分は、トークン数にもメッセージ数にも含める。
 //! 台帳には会話の中身・作業フォルダ・gitの情報・アカウントIDを入れない。
@@ -95,7 +99,7 @@ struct MessageRecord(i64, u32, bool);
 /// あとの行の解釈に要る値をここに残す。
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct FileState {
-    /// 読み終えた位置(バイト)。
+    /// 読み終えた位置(バイト)。圧縮ファイルは、読んだときのファイルの大きさ。
     offset: u64,
     #[serde(default)]
     session_id: Option<String>,
@@ -138,7 +142,7 @@ struct Ledger {
     limits: BTreeMap<String, LimitSnapshot>,
     #[serde(default)]
     context_windows: BTreeMap<String, ContextWindow>,
-    /// `token_count`はあるのに`token_usage_record`が無いファイルの数(使用量を数えられていない)。
+    /// 使用量を数えられていないファイルの数(`token_count`はあるのに`token_usage_record`が無いか、展開できない)。
     #[serde(default)]
     unsupported_files: u64,
     /// サーバーへ送る準備ができているか。無ければ、台帳の全記録を送る対象にする。falseに戻すと全部を再送する。
@@ -315,24 +319,42 @@ pub fn refresh_with(
             continue;
         };
         let mut state = ledger.files.get(&key).cloned().unwrap_or_default();
-        // 縮んだファイルは書き直されたものとして最初から読む。記録はIDで重複を除くので二重にならない。
-        if len < state.offset {
-            state = FileState::default();
-        }
         if len == state.offset {
             unsupported += u64::from(state.is_unsupported());
             continue;
         }
-        let Ok(chunk) = read_from(&path, state.offset) else {
-            unsupported += u64::from(state.is_unsupported());
-            continue;
+        let compressed = path.extension().is_some_and(|e| e == "zst");
+        // 圧縮ファイルは途中から読めない。縮んだファイルは書き直されたものとみる。どちらも最初から読む。
+        // 記録はIDで重複を除くので二重にならない。
+        if compressed || len < state.offset {
+            state = FileState::default();
+        }
+        let chunk = if compressed {
+            // 展開できない(壊れている・圧縮の途中)ファイルは、数に入っていないことを知らせる。
+            // 読み取り状態は残さず、次の取り込みでもう一度読む。
+            let Ok(chunk) = read_zst(&path) else {
+                unsupported += 1;
+                continue;
+            };
+            chunk
+        } else {
+            let Ok(chunk) = read_from(&path, state.offset) else {
+                unsupported += u64::from(state.is_unsupported());
+                continue;
+            };
+            chunk
         };
-        // 書き込み途中の最後の行は、次回に回す。
-        let Some(last_newline) = chunk.iter().rposition(|&b| b == b'\n') else {
-            unsupported += u64::from(state.is_unsupported());
-            continue;
+        // 書き込み途中の最後の行は、次回に回す。圧縮ファイルは書き終わっているので、全部読む。
+        let end = if compressed {
+            chunk.len()
+        } else {
+            let Some(last_newline) = chunk.iter().rposition(|&b| b == b'\n') else {
+                unsupported += u64::from(state.is_unsupported());
+                continue;
+            };
+            last_newline + 1
         };
-        let complete = &chunk[..=last_newline];
+        let complete = &chunk[..end];
         outcome.files_read += 1;
         outcome.bytes_read += complete.len() as u64;
         for line in complete.split(|&b| b == b'\n') {
@@ -344,7 +366,7 @@ pub fn refresh_with(
                 Err(_) => outcome.skipped_lines += 1,
             }
         }
-        state.offset += complete.len() as u64;
+        state.offset = if compressed { len } else { state.offset + end as u64 };
         unsupported += u64::from(state.is_unsupported());
         ledger.files.insert(key, state);
     }
@@ -368,10 +390,11 @@ fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             collect_jsonl(&path, out);
-        } else if path.extension().is_some_and(|e| e == "jsonl")
-            && !entry.file_name().to_string_lossy().starts_with("._")
-        {
-            out.push(path);
+        } else {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")) && !name.starts_with("._") {
+                out.push(path);
+            }
         }
     }
 }
@@ -382,6 +405,10 @@ fn read_from(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+fn read_zst(path: &Path) -> std::io::Result<Vec<u8>> {
+    zstd::stream::decode_all(fs::File::open(path)?)
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {

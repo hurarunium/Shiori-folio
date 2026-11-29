@@ -120,6 +120,72 @@ fn アーカイブへ移った履歴や写しは二重に数えない() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// 履歴の行を圧縮した中身。
+fn zst(lines: &[String]) -> Vec<u8> {
+    let mut text = Vec::new();
+    for l in lines {
+        writeln!(text, "{l}").unwrap();
+    }
+    zstd::stream::encode_all(text.as_slice(), 0).unwrap()
+}
+
+#[test]
+fn 圧縮された履歴も読み_変わらなければ読み直さない() {
+    let (root, home, ledgers) = dirs("zst");
+    let file = home.join("sessions/2026/10/11/a.jsonl.zst");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, zst(&[meta("s1", true), turn("t1", "m"), message("UserMessage", "u1"),
+        usage(TS, "r1", "s1", "t1")])).unwrap();
+    let first = refresh(&home, &ledgers, "pc1", false);
+    assert_eq!((first.files_read, first.new_responses, first.new_messages, first.skipped_lines), (1, 1, 1, 0));
+    assert_eq!(refresh(&home, &ledgers, "pc1", false).files_read, 0);
+    let s = summary(&ledgers, StatsRange::All, None);
+    assert_eq!((s.sessions, s.messages, s.total_tokens, s.models[0].model.as_str()), (1, 1, 120, "m"));
+    assert!(s.warnings.is_empty());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn あとから圧縮された履歴は二重に数えず_未取り込みの分は足す() {
+    let (root, home, ledgers) = dirs("compress");
+    let plain = home.join("sessions/a.jsonl");
+    let mut lines = vec![meta("s1", false), turn("t1", "m"), message("UserMessage", "u1"),
+        usage(TS, "r1", "s1", "t1")];
+    append(&plain, &lines);
+    refresh(&home, &ledgers, "pc1", true);
+    push_pending(&ledgers, "pc1", 100, |_| Ok(())).unwrap();
+    // 取り込んだあとに行が増えてから、圧縮されて元のファイルが消える。
+    lines.push(usage(TS, "r2", "s1", "t1"));
+    fs::write(home.join("sessions/a.jsonl.zst"), zst(&lines)).unwrap();
+    fs::remove_file(&plain).unwrap();
+    let o = refresh(&home, &ledgers, "pc1", true);
+    assert_eq!((o.new_responses, o.new_messages), (1, 0));
+    assert_eq!(take_delta(&ledgers, "pc1", 100).unwrap().len(), 1, "増えた応答だけを送る");
+    let s = summary(&ledgers, StatsRange::All, None);
+    assert_eq!((s.total_tokens, s.messages, s.sessions), (240, 1, 1));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn 展開できない圧縮ファイルは警告し_直れば読んで警告を消す() {
+    let (root, home, ledgers) = dirs("broken-zst");
+    let file = home.join("sessions/a.jsonl.zst");
+    let whole = zst(&[meta("s1", false), turn("t1", "m"), usage(TS, "r1", "s1", "t1")]);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // 途中で切れたファイル。
+    fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(refresh(&home, &ledgers, "pc1", false).new_responses, 0);
+        let s = summary(&ledgers, StatsRange::All, None);
+        assert_eq!(s.warnings.len(), 1, "黙って0にしない");
+    }
+    fs::write(&file, &whole).unwrap();
+    assert_eq!(refresh(&home, &ledgers, "pc1", false).new_responses, 1);
+    let s = summary(&ledgers, StatsRange::All, None);
+    assert_eq!((s.total_tokens, s.warnings.len()), (120, 0));
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn 差分で読んでも前の回のセッションとモデルを使う() {
     let (root, home, ledgers) = dirs("incr");
