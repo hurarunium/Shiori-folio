@@ -14,6 +14,10 @@
 //! Codexは古い履歴を`*.jsonl.zst`へ圧縮する(2026-11-29、Windowsで確認。中身の形は同じ)。圧縮ファイルは
 //! 途中から読めないので、新しいか大きさが変わったときに、最初から読む。記録はIDで重複を除く。
 //!
+//! Codexは、他のAIツール(Claude Codeなど)の会話を取り込める(2026-11-30、Macで確認)。取り込んだ行は
+//! Codexの利用ではないので数えない。取り込みの記録`external_agent_session_imports.json`にある会話は、
+//! 取り込んだ時刻までの行を除く(あとからCodexで続けた分は数える)。
+//!
 //! サブエージェントの分は、トークン数にもメッセージ数にも含める。
 //! 台帳には会話の中身・作業フォルダ・gitの情報・アカウントIDを入れない。
 
@@ -28,6 +32,8 @@ use std::path::{Path, PathBuf};
 const LEDGER_VERSION: u32 = 1;
 /// 履歴を読むフォルダ(Codexの設定フォルダからの相対)。アーカイブされた会話は後者へ移る。
 const HISTORY_DIRS: [&str; 2] = ["sessions", "archived_sessions"];
+/// 他のAIツールから取り込んだ会話の記録(Codexの設定フォルダの直下)。
+const IMPORTS_FILE: &str = "external_agent_session_imports.json";
 
 #[derive(Serialize, Deserialize, Clone, Copy, Default, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +111,9 @@ struct FileState {
     session_id: Option<String>,
     #[serde(default)]
     subagent: bool,
+    /// 他のAIツールから取り込んだ会話なら、取り込んだ時刻(秒)。この時刻までの行は数えない。
+    #[serde(default)]
+    imported_at: Option<i64>,
     /// `turn_id`ごとのモデル名。
     #[serde(default)]
     turn_models: BTreeMap<String, String>,
@@ -257,6 +266,38 @@ pub fn ledger_file_name(host: &str) -> String {
 
 // ---- 取り込み(端末側) ----
 
+#[derive(Deserialize)]
+struct ImportList {
+    records: Vec<ImportRecord>,
+}
+
+#[derive(Deserialize)]
+struct ImportRecord {
+    imported_thread_id: String,
+    /// 取り込んだ時刻(秒)。
+    imported_at: i64,
+}
+
+/// 取り込まれた会話のID → 取り込んだ時刻(秒)。記録が無ければ空。
+/// 記録があるのに読めないときはエラーにする。取り込んだ会話を数えて送ると、サーバーから消せないため。
+fn read_imports(codex_home: &Path) -> Result<HashMap<String, i64>, String> {
+    let path = codex_home.join(IMPORTS_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(format!("Codexの取り込み記録を読めません({IMPORTS_FILE}): {e}")),
+    };
+    let list: ImportList = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Codexの取り込み記録の形式を読めません({IMPORTS_FILE}): {e}"))?;
+    let mut imports = HashMap::new();
+    for r in list.records {
+        // 同じ会話を取り込み直した記録があれば、新しい時刻までを除く。
+        let at = imports.entry(r.imported_thread_id).or_insert(r.imported_at);
+        *at = r.imported_at.max(*at);
+    }
+    Ok(imports)
+}
+
 /// 取り込みの結果。
 #[derive(Serialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -294,6 +335,7 @@ pub fn refresh_with(
     let ledger_path = ledger_dir.join(ledger_file_name(host));
     let mut ledger = read_ledger(&ledger_path)?.unwrap_or_else(Ledger::new);
     ledger.host = host.to_string();
+    let imports = read_imports(codex_home)?;
     if for_server && !ledger.sync_initialized {
         ledger.dirty_responses = ledger.responses.keys().cloned().collect();
         ledger.dirty_messages = ledger.messages.keys().cloned().collect();
@@ -362,7 +404,9 @@ pub fn refresh_with(
                 continue;
             }
             match serde_json::from_slice::<HistoryLine>(line) {
-                Ok(parsed) => ingest_line(&mut ledger, &mut sessions, &mut state, parsed, &mut outcome),
+                Ok(parsed) => {
+                    ingest_line(&mut ledger, &mut sessions, &mut state, &imports, parsed, &mut outcome)
+                }
                 Err(_) => outcome.skipped_lines += 1,
             }
         }
@@ -432,6 +476,7 @@ fn ingest_line(
     ledger: &mut Ledger,
     sessions: &mut HashMap<String, u32>,
     state: &mut FileState,
+    imports: &HashMap<String, i64>,
     line: HistoryLine,
     outcome: &mut RefreshOutcome,
 ) {
@@ -442,11 +487,19 @@ fn ingest_line(
         .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
         .map(|t| t.timestamp());
     let track = ledger.sync_initialized;
+    // 取り込んだ会話の、取り込み時点までの使用量と発言は数えない(時刻の無い行も除く)。
+    if let Some(imported_at) = state.imported_at {
+        let countable = matches!(line.kind.as_str(), "token_usage_record" | "event_msg");
+        if countable && at.is_none_or(|at| at <= imported_at) {
+            return;
+        }
+    }
     match line.kind.as_str() {
         // 写された会話の`session_meta`が続くことに備え、ファイルの最初のものを使う。
         "session_meta" if state.session_id.is_none() => {
             state.session_id = text(p, "session_id").or_else(|| text(p, "id")).map(str::to_string);
             state.subagent = p.get("source").and_then(|s| s.get("subagent")).is_some();
+            state.imported_at = text(p, "id").and_then(|id| imports.get(id)).copied();
         }
         "turn_context" => {
             if let Some(model) = text(p, "model") {

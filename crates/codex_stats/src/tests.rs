@@ -378,6 +378,54 @@ fn 版が違う差分は断る() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// 他のAIツールから取り込んだ会話の`session_meta`。
+fn imported_meta(thread: &str) -> String {
+    line("session_meta", TS, json!({"session_id": thread, "id": thread, "source": "vscode"}))
+}
+
+#[test]
+fn 他のツールから取り込んだ会話は数えず_あとでcodexで続けた分は数える() {
+    let (root, home, ledgers) = dirs("import");
+    // TSは2026-11-27T01:00:00Z。取り込んだ時刻はその1分後。
+    let imported_at = DateTime::parse_from_rfc3339(TS).unwrap().timestamp() + 60;
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(IMPORTS_FILE),
+        json!({"records": [{"imported_thread_id": "imp1", "imported_at": imported_at, "title": "x"}]}).to_string())
+        .unwrap();
+    append(&home.join("sessions/a.jsonl"),
+        &[meta("s1", false), turn("t1", "m"), message("UserMessage", "u1"), usage(TS, "r1", "s1", "t1")]);
+    let imported = home.join("archived_sessions/b.jsonl");
+    append(&imported, &[imported_meta("imp1"), message("UserMessage", "item-1"),
+        message("AgentMessage", "item-2"), token_count(TS, 50.0, 1000)]);
+    refresh(&home, &ledgers, "pc1", false);
+    let s = summary(&ledgers, StatsRange::All, None);
+    assert_eq!((s.sessions, s.messages, s.total_tokens), (1, 1, 120));
+    assert!(s.limits.is_empty() && s.context_windows.is_empty() && s.warnings.is_empty());
+
+    // 差分で読んでも、取り込みの印は残る。取り込みより後の行は数える。
+    let later = "2026-11-27T02:00:00.000Z";
+    append(&imported, &[turn("t9", "m"),
+        line("event_msg", later, json!({"type": "item_completed", "item": {"type": "UserMessage", "id": "u9"}})),
+        usage(later, "r9", "imp1", "t9")]);
+    refresh(&home, &ledgers, "pc1", false);
+    let s = summary(&ledgers, StatsRange::All, None);
+    assert_eq!((s.sessions, s.messages, s.total_tokens), (2, 2, 240));
+    assert!(s.warnings.is_empty());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn 取り込み記録が読めないときは何も書かない() {
+    let (root, home, ledgers) = dirs("import-broken");
+    append(&home.join("sessions/a.jsonl"), &[meta("s1", false), message("UserMessage", "u1")]);
+    for broken in ["{", r#"{"other": []}"#] {
+        fs::write(home.join(IMPORTS_FILE), broken).unwrap();
+        assert!(refresh_with(&home, &ledgers, "pc1", NOW_MS, true).is_err());
+        assert!(!ledgers.join("pc1.json").exists());
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// 実物の履歴を一時フォルダの台帳へ取り込み、数字だけを表示する(手動確認用)。
 /// `cargo test real_history -- --ignored --nocapture`
 #[test]
