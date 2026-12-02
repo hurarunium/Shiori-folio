@@ -1111,5 +1111,63 @@ fn codexの取り込みから送信と合算までの一巡() {
     assert_eq!(s["totalTokens"], 240);
 }
 
+#[test]
+fn アーカイブは確認の計画と実行ができ移したものはoutdatedで索引はragへ送られる() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, seen) = fake_rag(dir.path().join("library"), dir.path().join("knowledge"));
+    let e = Env::with(|c| {
+        c.library = dir.path().join("library");
+        c.knowledge = dir.path().join("knowledge");
+        c.tasks = dir.path().join("tasks");
+        c.data = dir.path().join("data");
+        c.rag_port = port;
+    });
+    let lib = dir.path().join("library");
+    let put = |rel: &str, content: &str| {
+        let p = lib.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    };
+    let article = |status: &str| format!("---\ntitle: 資料\ntype: project\nkind: resource\nproject: shiori\ntags: [詩織]\nstatus: {status}\n---\n本文\n");
+    put("20-projects/shiori/resource/a.md", &article("new"));
+    put("20-projects/shiori/files/x.zip", "ZIP");
+    put("20-projects/shiori/files/x.zip.meta", "---\ntitle: 素材\ntype: project\nproject: shiori\ntags: [詩織]\nstatus: new\n---\n説明\n");
+    put("20-projects/shiori/memory.md", "---\ntitle: m\ntype: project\nkind: memory\nproject: shiori\ntags: [詩織]\n---\n中身\n");
+
+    // 認証が要る
+    assert_eq!(e.call("POST", "/api/v1/archive", None, Some(json!({"path": "library/20-projects/shiori/resource/a.md"}))).0, 401);
+    // 計画だけ(何も変えない)
+    let (code, v) = e.win("POST", "/api/v1/archive", Some(json!({"path": "library/20-projects/shiori/resource/a.md", "dry_run": true})));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["dry_run"], true);
+    assert_eq!(v["moves"][0]["to"], "library/90-archive/20-projects/shiori/a.md");
+    assert!(lib.join("20-projects/shiori/resource/a.md").exists() && !lib.join("90-archive").exists());
+    assert!(seen.lock().unwrap().iter().all(|l| !l.contains("90-archive")));
+
+    // 実行。移し、outdatedにして、移動先を索引へ送る
+    let (code, v) = e.win("POST", "/api/v1/archive", Some(json!({"path": "library/20-projects/shiori/resource/a.md"})));
+    assert_eq!((code, v["indexed"].as_bool()), (200, Some(true)), "{v}");
+    assert!(!lib.join("20-projects/shiori/resource/a.md").exists());
+    let moved = std::fs::read_to_string(lib.join("90-archive/20-projects/shiori/a.md")).unwrap();
+    assert!(moved.contains("status: outdated") && !moved.contains("status: new"), "{moved}");
+    let log = seen.lock().unwrap().clone();
+    assert!(log.iter().any(|l| l.starts_with("/reindex_file") && l.contains("90-archive/20-projects/shiori/a.md")), "{log:?}");
+
+    // 素材は、実体を指しても、組で移る
+    let (code, v) = e.win("POST", "/api/v1/archive", Some(json!({"path": "library/20-projects/shiori/files/x.zip"})));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["moves"].as_array().unwrap().len(), 2);
+    assert_eq!(std::fs::read_to_string(lib.join("90-archive/20-projects/shiori/files/x.zip")).unwrap(), "ZIP");
+    assert!(std::fs::read_to_string(lib.join("90-archive/20-projects/shiori/files/x.zip.meta")).unwrap().contains("status: outdated"));
+
+    // 断るもの: memory(422)、すでにアーカイブ(422)、無い(404)、libraryの外(403)・形の不正(400)
+    assert_eq!(e.win("POST", "/api/v1/archive", Some(json!({"path": "library/20-projects/shiori/memory.md"}))).0, 422);
+    assert_eq!(e.win("POST", "/api/v1/archive", Some(json!({"path": "library/90-archive/20-projects/shiori/a.md"}))).0, 422);
+    assert_eq!(e.win("POST", "/api/v1/archive", Some(json!({"path": "library/20-projects/shiori/resource/none.md"}))).0, 404);
+    assert_eq!(e.win("POST", "/api/v1/archive", Some(json!({"path": "knowledge/a.md"}))).0, 403);
+    assert_eq!(e.win("POST", "/api/v1/archive", Some(json!({"path": "a.md"}))).0, 400);
+    assert!(lib.join("20-projects/shiori/memory.md").exists());
+}
+
 #[allow(dead_code)]
 fn _unused(_: &Path) {}

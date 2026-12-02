@@ -234,6 +234,7 @@ fn route(app: &App, method: &Method, path: &str, url: &str, body: &str, device: 
         (Method::Put, "/api/v1/doc") => doc_put(app, body),
         (Method::Delete, "/api/v1/doc") => doc_delete(app, url),
         (Method::Post, "/api/v1/save") => save(app, body, device),
+        (Method::Post, "/api/v1/archive") => archive(app, body),
         (Method::Post, "/api/v1/journal/append") => journal_append(app, body, device),
         (Method::Post, "/api/v1/search/library") => search(app, "search_library", body),
         (Method::Post, "/api/v1/search/shelf") => search(app, "search_shelf", body),
@@ -336,6 +337,44 @@ fn doc_delete(app: &App, url: &str) -> Reply {
     }
     match fsx::remove(app.root_of(area), rel, query_param(url, "expect_rev").as_deref()) {
         Ok(()) => (200, json!({"deleted": p})),
+        Err(e) => store_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ArchiveBody {
+    path: String,
+    /// true なら、何をどこへ動かすかだけを返し、何も変えない
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// 記事・素材を `90-archive/` へ移す(`POST /api/v1/archive`)。対象は、libraryの記事と素材だけ。
+/// 移した記事・`.meta` は `status: outdated` になる。索引は、移動先で登録し直す(同じ名前のチャンクは置き換わる)。
+fn archive(app: &App, body: &str) -> Reply {
+    let b: ArchiveBody = match parse(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let Some((area, rel)) = split_area(&b.path) else { return err(400, "パスは library/… の形") };
+    if area != Area::Library {
+        return err(403, "アーカイブへ移せるのは、libraryの記事と素材だけ");
+    }
+    let result = if b.dry_run {
+        library_store::archive::plan(&app.roots.library, app.layout, rel)
+    } else {
+        library_store::archive::archive(&app.roots.library, app.layout, rel)
+    };
+    match result {
+        Ok(plan) => {
+            let indexed = !b.dry_run && app.reindex(&Reindex::Library(plan.reindex.clone()));
+            let moves: Vec<Value> = plan
+                .moves
+                .iter()
+                .map(|m| json!({"from": format!("library/{}", m.from), "to": format!("library/{}", m.to)}))
+                .collect();
+            (200, json!({"dry_run": b.dry_run, "moves": moves, "status": library_store::archive::ARCHIVED_STATUS, "indexed": indexed}))
+        }
         Err(e) => store_err(e),
     }
 }
