@@ -90,6 +90,12 @@ pub fn resolve_pending(c: &Client, kind: &str, key: &str, action: &str) -> R {
     )
 }
 
+/// 記事・素材(`library/…`)を `90-archive/` へ移す。移した記事・`.meta` は `status: outdated` になる。
+/// `dry_run` なら、何も変えず、何をどこへ動かすかだけを返す(`{dry_run, moves: [{from, to}], status, indexed}`)。
+pub fn archive(c: &Client, path: &str, dry_run: bool) -> R {
+    c.post("/api/v1/archive", &serde_json::json!({ "path": path, "dry_run": dry_run }))
+}
+
 /// メモを受信箱(`00-inbox/{stem}.md`)に新規作成する。同じ名前があれば `{stem}-2.md`、`-3` … と連番を付ける。
 /// 保存したファイル名を返す。サーバーが、保存と同時に索引へ入れる。
 pub fn save_inbox_memo(c: &Client, stem: &str, markdown: &str) -> Result<String, ClientError> {
@@ -181,7 +187,9 @@ mod tests {
         list(&c, "library/20-projects/shiori/journal", 3).unwrap();
         pending(&c).unwrap();
         resolve_pending(&c, "tag", "新 タグ", "confirm").unwrap();
+        archive(&c, "library/20-projects/shiori/files/a.zip", true).unwrap();
         let log = seen.lock().unwrap().clone();
+        assert_eq!(log[10], r#"POST /api/v1/archive {"dry_run":true,"path":"library/20-projects/shiori/files/a.zip"}"#);
         assert_eq!(log[8], "GET /api/v1/pending ");
         assert!(log[9].starts_with("POST /api/v1/pending/resolve?kind=tag&key=%E6%96%B0%20%E3%82%BF%E3%82%B0&action=confirm"));
         assert_eq!(log[0], "GET /api/v1/library-index ");

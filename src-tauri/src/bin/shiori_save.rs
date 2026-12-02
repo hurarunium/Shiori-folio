@@ -9,6 +9,7 @@
 //!         `shiori-save [--expect-updated <updated>] <memory.md>`(共通記憶MD、詩織Ver4.1)
 //!         `shiori-save <type: knowledgeの記事>`(知識の棚、詩織Ver5.0候補。保存先はlibrary/ではなくknowledge/)
 //!         `shiori-save --journal --project <名前> [--ai <名前>] [--summary "1行"] <節の本文.md>`(日誌への追記、詩織Ver7.0。サーバーにつないでいるときだけ)
+//!         `shiori-save --archive <library/…のパス> [--dry-run]`(記事・素材を90-archive/へ移す。詩織Ver7.1。サーバーにつないでいるときだけ)
 //!         `shiori-save --doc-get <path> --out <作業用のファイル>`(手順書・規約を読む。本文を書き出し、版 rev を表示する。詩織Ver7.0)
 //!         `shiori-save --doc <path> [--expect-rev <読んだrev>] <作業用のファイル>`(手順書・規約を書く。上書きは、読んだ版のときだけ。旧版は退避される)
 //!
@@ -66,10 +67,16 @@ fn run() -> Result<()> {
     let (mut journal_project, mut journal_ai, mut journal_summary) = (None, None, None);
     // 手順書・規約の更新(詩織Ver7.0): --doc-get <path> --out <ファイル> / --doc <path> [--expect-rev <版>] <ファイル>
     let (mut doc_get, mut doc_put, mut doc_out, mut expect_rev) = (None, None, None, None);
+    // アーカイブへの移動(詩織Ver7.1): --archive <library/…のパス> [--dry-run]
+    let (mut archive_path, mut dry_run) = (None, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--copy" {
             copy_mode = true;
+        } else if arg == "--dry-run" {
+            dry_run = true;
+        } else if arg == "--archive" {
+            archive_path = Some(args.next().ok_or_else(|| anyhow!("--archiveには、移す記事・素材のパス(library/…)が必要です"))?);
         } else if arg == "--doc-get" || arg == "--doc" || arg == "--out" || arg == "--expect-rev" {
             let value = args.next().ok_or_else(|| anyhow!("{arg}には値が必要です"))?;
             match arg.as_str() {
@@ -97,6 +104,19 @@ fn run() -> Result<()> {
         } else {
             bail!("引数が多すぎます: {arg}");
         }
+    }
+    // 記事・素材のアーカイブ: サーバーが、決まった規則で90-archive/へ移し、status を outdated にして、索引を合わせる
+    if let Some(path) = archive_path {
+        if source_arg.is_some() || copy_mode || journal || doc_get.is_some() || doc_put.is_some() {
+            bail!("--archiveは、ほかの保存・更新の指定とは一緒に使えません");
+        }
+        let client = Client::load(&project_root().join("data"), "cli").ok_or_else(|| {
+            anyhow!("アーカイブへの移動(--archive)は、サーバーにつないでいるとき(data/server.json があるとき)だけ使えます")
+        })?;
+        return archive_remote(&client, &path, dry_run);
+    }
+    if dry_run {
+        bail!("--dry-runは、--archiveと一緒に使います");
     }
     // 手順書・規約の読み出し: サーバーの本文を作業用のファイルへ書き、版(rev)を表示する
     if let Some(path) = doc_get {
@@ -313,6 +333,17 @@ fn show_server_notes(result: &serde_json::Value) {
 }
 
 /// 日誌への追記。節の本文(見出しなし)をサーバーへ送る。日付・見出し・全体の日誌の目次は、サーバーが付ける。
+fn archive_remote(client: &Client, path: &str, dry_run: bool) -> Result<()> {
+    let result = shiori_client::library::archive(client, path, dry_run)?;
+    if dry_run {
+        shiori_log::info("SAVE", "アーカイブの計画を出した", &[("対象", &path)]);
+    } else {
+        shiori_log::info("SAVE", "アーカイブへ移した", &[("対象", &path)]);
+    }
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
 fn journal_remote(
     client: &Client,
     source: &Path,
