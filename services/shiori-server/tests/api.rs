@@ -1151,12 +1151,23 @@ fn アーカイブは確認の計画と実行ができ移したものはoutdated
     let moved = std::fs::read_to_string(lib.join("90-archive/20-projects/shiori/a.md")).unwrap();
     assert!(moved.contains("status: outdated") && !moved.contains("status: new"), "{moved}");
     let log = seen.lock().unwrap().clone();
-    assert!(log.iter().any(|l| l.starts_with("/reindex_file") && l.contains("90-archive/20-projects/shiori/a.md")), "{log:?}");
+    // 移動先の次に、移動元も送る(送らないと、移す前のチャンクが検索に残る)
+    let sent = |log: &[String]| -> Vec<String> {
+        log.iter()
+            .filter_map(|l| l.strip_prefix("/reindex_file "))
+            .map(|b| serde_json::from_str::<Value>(b).unwrap()["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(sent(&log), ["90-archive/20-projects/shiori/a.md", "20-projects/shiori/resource/a.md"]);
 
     // 素材は、実体を指しても、組で移る
     let (code, v) = e.win("POST", "/api/v1/archive", Some(json!({"path": "library/20-projects/shiori/files/x.zip"})));
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["moves"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        sent(&seen.lock().unwrap())[2..],
+        ["90-archive/20-projects/shiori/files/x.zip.meta", "20-projects/shiori/files/x.zip.meta"]
+    );
     assert_eq!(std::fs::read_to_string(lib.join("90-archive/20-projects/shiori/files/x.zip")).unwrap(), "ZIP");
     assert!(std::fs::read_to_string(lib.join("90-archive/20-projects/shiori/files/x.zip.meta")).unwrap().contains("status: outdated"));
 

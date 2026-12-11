@@ -34,8 +34,9 @@ pub struct Move {
 pub struct Plan {
     /// 動かすファイル。記事は1件、素材は実体と `.meta` の2件(実体が無い孤児の `.meta` は1件)。
     pub moves: Vec<Move>,
-    /// 移したあとに、索引へ登録し直すファイル(移動先の、記事または `.meta`)。
-    pub reindex: String,
+    /// 移したあとに、索引へ知らせるファイル(記事または `.meta`)。移動先、移動元の順。
+    /// 索引は記事をパスで区別するので、移動元も知らせないと、移す前のチャンクが検索に残る。
+    pub reindex: Vec<String>,
 }
 
 fn invalid(m: impl Into<String>) -> StoreError {
@@ -159,7 +160,7 @@ pub fn plan(root: &Path, _layout: Layout, rel: &str) -> Result<Plan, StoreError>
             return Err(StoreError::Exists(m.to.clone()));
         }
     }
-    Ok(Plan { moves, reindex: doc_dest })
+    Ok(Plan { moves, reindex: vec![doc_dest, doc_rel] })
 }
 
 /// 動かす。途中で失敗したときは、できるだけ元に戻し、元のファイルを残す。
@@ -276,7 +277,7 @@ mod tests {
         d.put("20-projects/p/resource/a.md", &article("resource", "new"));
         let p = archive(&d.0, Layout::V7, "20-projects/p/resource/a.md").unwrap();
         assert_eq!(p.moves, vec![Move { from: "20-projects/p/resource/a.md".into(), to: "90-archive/20-projects/p/a.md".into() }]);
-        assert_eq!(p.reindex, "90-archive/20-projects/p/a.md");
+        assert_eq!(p.reindex, vec!["90-archive/20-projects/p/a.md", "20-projects/p/resource/a.md"]);
         assert!(!d.has("20-projects/p/resource/a.md"));
         let moved = d.read("90-archive/20-projects/p/a.md");
         assert!(moved.contains("status: outdated"), "{moved}");
@@ -292,7 +293,8 @@ mod tests {
         // 実体を指しても、組で動く
         let p = archive(&d.0, Layout::V7, "20-projects/p/files/x.zip").unwrap();
         assert_eq!(p.moves.len(), 2);
-        assert_eq!(p.reindex, "90-archive/20-projects/p/files/x.zip.meta");
+        // 実体を指しても、索引へ知らせるのは `.meta` の方
+        assert_eq!(p.reindex, vec!["90-archive/20-projects/p/files/x.zip.meta", "20-projects/p/files/x.zip.meta"]);
         assert_eq!(d.read("90-archive/20-projects/p/files/x.zip"), "ZIPの中身");
         assert!(d.read("90-archive/20-projects/p/files/x.zip.meta").contains("status: outdated"));
         assert!(d.read("90-archive/20-projects/p/files/x.zip.meta").contains("sha256: abc"));

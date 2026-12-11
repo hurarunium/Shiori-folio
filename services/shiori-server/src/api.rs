@@ -350,7 +350,7 @@ struct ArchiveBody {
 }
 
 /// 記事・素材を `90-archive/` へ移す(`POST /api/v1/archive`)。対象は、libraryの記事と素材だけ。
-/// 移した記事・`.meta` は `status: outdated` になる。索引は、移動先で登録し直す(同じ名前のチャンクは置き換わる)。
+/// 移した記事・`.meta` は `status: outdated` になる。索引は、移動先を登録し、移動元のチャンクを外す。
 fn archive(app: &App, body: &str) -> Reply {
     let b: ArchiveBody = match parse(body) {
         Ok(b) => b,
@@ -367,7 +367,9 @@ fn archive(app: &App, body: &str) -> Reply {
     };
     match result {
         Ok(plan) => {
-            let indexed = !b.dry_run && app.reindex(&Reindex::Library(plan.reindex.clone()));
+            // 片方が失敗しても、もう片方は試す(`all` は途中でやめるので使わない)
+            let indexed = !b.dry_run
+                && plan.reindex.iter().fold(true, |ok, rel| app.reindex(&Reindex::Library(rel.clone())) && ok);
             let moves: Vec<Value> = plan
                 .moves
                 .iter()
