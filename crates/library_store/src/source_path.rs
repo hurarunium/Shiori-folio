@@ -1,10 +1,9 @@
 //! 図書館の記事(RAGのメタデータ"source")から、実ファイルを探す。
 //!
-//! sourceは通常、ファイル名だけ(library全体で一意という前提、services/rag/indexing.py)。
-//! ただし共通記憶MD(kind: memory、詩織Ver4.1)は、どのプロジェクトも同じ`memory.md`という
-//! 名前になるため、sourceを`{project}/memory.md`にしている(`source_name_for`)。この場合は、
-//! source_category(`20-areas`など)からの相対パスそのものとして扱う。services/rag/app.pyの
-//! `_resolve_source_path`と同じ考え方。
+//! shiori-rag(索引の版3から)のsourceは、source_category(`20-projects`など)のフォルダからの
+//! 相対パス(`{project}/memory.md`・`{project}/journal/2026-12-03.md` など)。別のプロジェクトの
+//! 同じ名前のファイルを分けるため。「/」を含むsourceは、その相対パスそのものとして扱う。
+//! カテゴリ直下のファイルと、Python版(services/rag)の索引のsourceは、ファイル名だけ。
 
 use std::path::{Component, Path, PathBuf};
 

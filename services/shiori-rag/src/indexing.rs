@@ -26,7 +26,9 @@ use crate::text::read_text;
 
 /// 索引の形の版。Python版の5(memoryのsourceとupdated)までと同じ中身を、新しい置き場で1から始める。
 // 2: 日誌(kind: journal)の新しさに `updated` を使うようにした(Ver7.0、P-16)。版が違うと、次の起動で全部を作り直す
-pub const SCHEMA_VERSION: u32 = 2;
+// 3: libraryの `source` を、カテゴリのフォルダからの相対パスにした(別のプロジェクトの同じ名前のファイル
+//    `memory.md`・日誌の `2026-12-03.md` などが、1つの記事として混ざっていた)
+pub const SCHEMA_VERSION: u32 = 3;
 const STATE_FILE: &str = ".index_state.json";
 const SCHEMA_FILE: &str = ".index_schema";
 const PROGRESS_FILE: &str = ".index_progress.json";
@@ -35,12 +37,21 @@ const EXTRACT_CACHE_DIR: &str = "extract-cache";
 /// 素材の記事(rel)ごとに、使っている抽出キャッシュの名前。同期の終わりに、ここに無いキャッシュを消す
 const EXTRACT_USED_FILE: &str = ".extract_cache_used.json";
 const META_SUFFIX: &str = ".meta";
-const MEMORY_FILE_NAME: &str = "memory.md";
-const MEMORY_PARENT_CATEGORIES: &[&str] = &["10-projects", "20-areas"];
+
+/// 索引の中の記事の名前(`source`)の付け方。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SourceNaming {
+    /// ファイル名だけ(知識の棚。アプリが棚の記事を名前で開くので、従来のまま)
+    FileName,
+    /// カテゴリのフォルダからの相対パス(library。同じ名前のファイルが別のフォルダにあっても混ざらない)
+    CategoryPath,
+}
 
 /// 1つのコレクション(libraryか棚)の、索引と、その元のフォルダ。
 pub struct Index {
     pub name: &'static str,
+    /// 記事の名前(`source`)の付け方
+    naming: SourceNaming,
     /// 記事の置き場(library/ か knowledge/)
     pub knowledge_dir: PathBuf,
     /// 索引の置き場
@@ -58,10 +69,11 @@ pub struct LexicalCache {
 }
 
 impl Index {
-    pub fn open(name: &'static str, knowledge_dir: PathBuf, state_dir: PathBuf) -> std::io::Result<Self> {
+    pub fn open(name: &'static str, naming: SourceNaming, knowledge_dir: PathBuf, state_dir: PathBuf) -> std::io::Result<Self> {
         let (collection, report) = Collection::open(&state_dir)?;
         let index = Self {
             name,
+            naming,
             knowledge_dir,
             state_dir,
             collection: RwLock::new(collection),
@@ -72,7 +84,7 @@ impl Index {
             // 壊れていた記事の名前は分からないので、索引に無い記事を「未登録」に戻して作り直させる
             let col = index.collection.read().unwrap();
             let mut state = index.load_state();
-            state.retain(|rel, _| col.has_source(&source_name_for(rel)));
+            state.retain(|rel, _| col.has_source(&index.source_of(rel)));
             drop(col);
             index.save_state(&state);
         }
@@ -172,7 +184,7 @@ impl Index {
             .into_iter()
             .map(|p| (rel_of(&p, &self.knowledge_dir), p))
             .collect();
-        let current_names: HashSet<String> = current.keys().map(|r| source_name_for(r)).collect();
+        let current_names: HashSet<String> = current.keys().map(|r| self.source_of(r)).collect();
         let mut report = SyncReport::default();
 
         if schema_changed {
@@ -191,8 +203,8 @@ impl Index {
         let gone: Vec<String> = state.keys().filter(|r| !current.contains_key(*r)).cloned().collect();
         for rel in gone {
             // 同じ名前のファイルが別の場所にある(移動した)ときは、チャンクを消さず状態だけ消す
-            if !current_names.contains(&source_name_for(&rel)) {
-                let _ = self.collection.write().unwrap().delete_source(&source_name_for(&rel));
+            if !current_names.contains(&self.source_of(&rel)) {
+                let _ = self.collection.write().unwrap().delete_source(&self.source_of(&rel));
             }
             self.record_extract_status(&rel, None, false);
             state.remove(&rel);
@@ -292,6 +304,9 @@ impl Index {
         // libraryの中の絶対パスで呼ばれても、状態のキーは同期と同じ相対の名前にする
         let path = self.knowledge_dir.join(relative_path.replace('\\', "/"));
         if !path.is_file() {
+            // 移動・削除のあとに元のパスで呼ばれたら、その記事のチャンクを索引から外す。
+            // `source` がパスごとになったので、移動先を登録し直しても、元のチャンクは置き換わらない
+            self.forget_missing(&path);
             return Err(ReindexError::NotFound);
         }
         // 名前は、確かめたのと同じ正規化したパスから作る(`sub/../a.md` を別の名前で登録しない)。
@@ -306,6 +321,40 @@ impl Index {
         self.save_state(&state);
         self.mark_dirty();
         Ok(count)
+    }
+
+    /// 無くなった記事のチャンクと状態を消す。索引の場所の外・対象外の名前は何もしない。
+    fn forget_missing(&self, path: &Path) {
+        // 無いファイルは正規化(canonicalize)できないので、字面で、索引の場所の中かを確かめる
+        let Ok(inner) = path.strip_prefix(&self.knowledge_dir) else { return };
+        if inner.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            return;
+        }
+        let rel = rel_of(path, &self.knowledge_dir);
+        if rel.is_empty() || !is_indexable_path(path, &self.knowledge_dir) {
+            return;
+        }
+        let _w = self.write_lock.lock().unwrap();
+        let source = self.source_of(&rel);
+        let mut state = self.load_state();
+        // 同じ名前(棚のファイル名)の別の記事がまだあるなら、そのチャンクは消さない
+        let shared = state.keys().any(|r| *r != rel && self.source_of(r) == source && self.knowledge_dir.join(r).is_file());
+        if !shared {
+            let _ = self.collection.write().unwrap().delete_source(&source);
+        }
+        if state.remove(&rel).is_some() {
+            self.save_state(&state);
+        }
+        self.record_extract_status(&rel, None, false);
+        self.mark_dirty();
+    }
+
+    /// 相対の名前から、索引の中の記事の名前(`source`)を決める。
+    pub fn source_of(&self, rel: &str) -> String {
+        match self.naming {
+            SourceNaming::FileName => file_name_of(rel),
+            SourceNaming::CategoryPath => source_name_for(rel),
+        }
     }
 
     /// メモの即時登録(`/add_document`)。同じIDなら上書き。
@@ -325,11 +374,12 @@ impl Index {
 
     /// 1つの記事のチャンクを作り、埋め込み、索引の中のその記事の分を丸ごと置き換える。
     fn embed_file(&self, embedder: &Embedder, path: &Path, rel: &str) -> Result<usize, EmbedError> {
-        let source = source_name_for(rel);
+        let source = self.source_of(rel);
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        let is_memory = source != file_name;
-        let stem = if is_memory {
-            format!("memory@{}", source.split('/').next().unwrap_or(""))
+        let stem = if self.naming == SourceNaming::CategoryPath {
+            // チャンクのIDも記事ごとに一意にする(ファイル名のstemでは、同じ名前のファイルどうしでIDが重なる)。
+            // sourceは拡張子まで含むので、「X.zip.meta」と「X.zip.md」も重ならない
+            source.clone()
         } else if file_name.ends_with(META_SUFFIX) {
             // 「X.zip.meta」のstemは「X.zip」で、X.zip.mdと重なりうるので、.metaは名前全体を使う
             file_name.clone()
@@ -493,14 +543,24 @@ pub fn passage_of(r: &Record) -> String {
 }
 
 /// library/からの相対パスから、メタデータの "source" に入れる名前を決める。
-/// 通常はファイル名。memory(`10-projects|20-areas/{project}/memory.md`)だけは `{project}/memory.md`。
+/// カテゴリのフォルダ(`source_category`)からの相対パス(例: `20-projects/shiori/memory.md` → `shiori/memory.md`、
+/// `20-projects/shiori/journal/2026-12-03.md` → `shiori/journal/2026-12-03.md`)。library直下のファイルは、ファイル名。
+/// 以前はファイル名だけ(memoryだけ `{project}/memory.md`)で、別のフォルダの同じ名前のファイルが1つの記事に
+/// まとめられ、片方のチャンクがもう片方を上書きしていた。探す側(`resolve_source_file` など)は、`/` を含む
+/// sourceを、カテゴリのフォルダからの相対パスとして、そのまま開く。
 pub fn source_name_for(relative_path: &str) -> String {
     let rel = relative_path.replace('\\', "/");
     let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() == 3 && MEMORY_PARENT_CATEGORIES.contains(&parts[0]) && parts[2] == MEMORY_FILE_NAME {
-        return format!("{}/{MEMORY_FILE_NAME}", parts[1]);
+    match parts.len() {
+        0 => String::new(),
+        1 => parts[0].to_string(),
+        _ => parts[1..].join("/"),
     }
-    parts.last().copied().unwrap_or("").to_string()
+}
+
+/// 相対パスのファイル名(知識の棚の "source")。
+fn file_name_of(relative_path: &str) -> String {
+    relative_path.replace('\\', "/").rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_string()
 }
 
 /// library/直下のサブフォルダ名。直下のファイルは "uncategorized"。
@@ -600,8 +660,12 @@ mod tests {
     fn sourceの名前() {
         assert_eq!(source_name_for("20-areas/shiori/memory.md"), "shiori/memory.md");
         assert_eq!(source_name_for("20-areas\\shiori\\memory.md"), "shiori/memory.md");
-        assert_eq!(source_name_for("20-areas/shiori/resource/memory.md"), "memory.md");
-        assert_eq!(source_name_for("40-profile/memory-global.md"), "memory-global.md");
+        assert_eq!(source_name_for("20-projects/shiori/memory.md"), "shiori/memory.md");
+        assert_eq!(source_name_for("20-projects/shiori/resource/memory.md"), "shiori/resource/memory.md");
+        assert_eq!(source_name_for("20-projects/a/journal/2026-12-03.md"), "a/journal/2026-12-03.md");
+        assert_eq!(source_name_for("10-common/memory-global.md"), "memory-global.md");
+        assert_eq!(source_name_for("a.md"), "a.md");
+        assert_eq!(file_name_of("python/x/a.md"), "a.md");
         assert_eq!(source_category_for("a.md"), "uncategorized");
         assert_eq!(source_category_for("30-resources/skills/x.md"), "30-resources");
     }
@@ -632,7 +696,7 @@ mod tests {
     fn 使われなくなった抽出キャッシュは_ほかの記事が使っていなければ消す() {
         let d = tempfile::tempdir().unwrap();
         let state = d.path().join("state");
-        let index = Index::open("test", d.path().join("library"), state.clone()).unwrap();
+        let index = Index::open("test", SourceNaming::CategoryPath, d.path().join("library"), state.clone()).unwrap();
         let cache = state.join(EXTRACT_CACHE_DIR);
         fs::create_dir_all(&cache).unwrap();
         for n in ["a-v1.json", "b-v1.json"] {
@@ -687,5 +751,142 @@ mod tests {
         assert_eq!(index_key("30-resources\\x.md"), "30-resources/x.md");
         assert_eq!(rel_of(&base.join(base.join("a/b.md")), base), "a/b.md", "libraryの中の絶対パス");
         assert_eq!(source_name_for(&rel_of(&base.join(nfd), base)), "\u{30b2}\u{30fc}\u{30e0}.md");
+    }
+
+    /// 何を送っても同じ埋め込みを返す、偽の埋め込みのサーバー(試験が終わるまで動かしておく)。
+    fn fake_embedder() -> Embedder {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                // 要求を最後まで読んでから返す(読み残して閉じると、応答の前に接続がリセットされる)
+                let mut got = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let Ok(n) = stream.read(&mut buf) else { break };
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len: usize = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if got.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let body = "{\"data\":[{\"embedding\":[0.5,0.25]}]}";
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        .as_bytes(),
+                );
+            }
+        });
+        Embedder::new(port)
+    }
+
+    fn write_doc(lib: &Path, rel: &str, title: &str) {
+        let path = lib.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("---\ntitle: {title}\ntype: project\nstatus: new\n---\n\n## 見出し\n\n{title}の本文\n")).unwrap();
+    }
+
+    /// 索引の中の、記事の名前 → (タイトル, 相対パス)。チャンクのIDの重なりも確かめる。
+    fn indexed(index: &Index) -> BTreeMap<String, (String, String)> {
+        let col = index.collection.read().unwrap();
+        let ids: Vec<&String> = col.records().map(|r| &r.id).collect();
+        let unique: HashSet<&String> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), unique.len(), "チャンクのIDが重なっている: {ids:?}");
+        col.records()
+            .map(|r| {
+                let s = |k: &str| r.metadata.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                (s("source"), (s("title"), s("relative_path")))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn 別のフォルダの同じ名前のファイルは別の記事として登録する() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = d.path().join("library");
+        let docs = [
+            ("20-projects/Project-DoomPortal/memory.md", "DoomPortalの共通記憶"),
+            ("20-projects/2026_Autumn_GameJam/memory.md", "GameJamの共通記憶"),
+            ("20-projects/Project-DoomPortal/journal/2026-12-03.md", "DoomPortalの日誌"),
+            ("20-projects/shiori/journal/2026-12-03.md", "詩織の日誌"),
+            ("10-common/memory-global.md", "全体の共通記憶"),
+        ];
+        for (rel, title) in docs {
+            write_doc(&lib, rel, title);
+        }
+        let index = Index::open("test", SourceNaming::CategoryPath, lib.clone(), d.path().join("state")).unwrap();
+        let report = index.sync(&fake_embedder());
+        assert_eq!(report.added.len(), docs.len());
+        let got = indexed(&index);
+        let want: BTreeMap<String, (String, String)> = docs
+            .iter()
+            .map(|(rel, title)| (source_name_for(rel), (title.to_string(), rel.to_string())))
+            .collect();
+        assert_eq!(got, want);
+
+        // 片方を登録し直しても、もう片方は消えない(以前は同じ "memory.md" として上書きしていた)
+        write_doc(&lib, "20-projects/Project-DoomPortal/memory.md", "DoomPortalの共通記憶(更新)");
+        index.reindex_one(&fake_embedder(), "20-projects/Project-DoomPortal/memory.md").unwrap();
+        let got = indexed(&index);
+        assert_eq!(got["Project-DoomPortal/memory.md"].0, "DoomPortalの共通記憶(更新)");
+        assert_eq!(got["2026_Autumn_GameJam/memory.md"].0, "GameJamの共通記憶");
+
+        // 移動・削除したあとに元のパスで登録し直すと、その記事だけが索引から外れる
+        fs::remove_file(lib.join("20-projects/2026_Autumn_GameJam/memory.md")).unwrap();
+        assert!(matches!(
+            index.reindex_one(&fake_embedder(), "20-projects/2026_Autumn_GameJam/memory.md"),
+            Err(ReindexError::NotFound)
+        ));
+        let got = indexed(&index);
+        assert!(!got.contains_key("2026_Autumn_GameJam/memory.md"));
+        assert!(got.contains_key("Project-DoomPortal/memory.md"));
+        assert!(!index.load_state().contains_key("20-projects/2026_Autumn_GameJam/memory.md"));
+        // 外へ出るパスは、無くても何も消さない
+        let _ = index.reindex_one(&fake_embedder(), "../library/20-projects/Project-DoomPortal/memory.md");
+        assert!(indexed(&index).contains_key("Project-DoomPortal/memory.md"));
+    }
+
+    #[test]
+    fn 古い形の索引は版を上げると作り直して古い名前のチャンクを消す() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = d.path().join("library");
+        let state = d.path().join("state");
+        write_doc(&lib, "20-projects/a/memory.md", "aの共通記憶");
+        write_doc(&lib, "20-projects/b/memory.md", "bの共通記憶");
+        {
+            // 版2の索引: どちらも "memory.md" という名前で、後から登録した方だけが残っていた
+            let (mut col, _) = Collection::open(&state).unwrap();
+            let mut m = Map::new();
+            m.insert("source".into(), "memory.md".into());
+            m.insert("title".into(), "bの共通記憶".into());
+            col.replace_source("memory.md", vec![Record { id: "20-projects-memory-0".into(), document: "x".into(), metadata: m, embedding: vec![0.0, 0.0] }]).unwrap();
+            fs::write(state.join(SCHEMA_FILE), "2").unwrap();
+        }
+        let index = Index::open("test", SourceNaming::CategoryPath, lib, state).unwrap();
+        index.sync(&fake_embedder());
+        let got: Vec<String> = indexed(&index).into_keys().collect();
+        assert_eq!(got, vec!["a/memory.md".to_string(), "b/memory.md".to_string()]);
+    }
+
+    #[test]
+    fn 棚の記事の名前はファイル名のまま() {
+        let d = tempfile::tempdir().unwrap();
+        let shelf = d.path().join("knowledge");
+        write_doc(&shelf, "rust/所有権.md", "所有権");
+        let index = Index::open("test", SourceNaming::FileName, shelf, d.path().join("state")).unwrap();
+        index.sync(&fake_embedder());
+        assert_eq!(indexed(&index).into_keys().collect::<Vec<_>>(), vec!["所有権.md".to_string()]);
     }
 }

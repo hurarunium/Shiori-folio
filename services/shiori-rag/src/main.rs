@@ -136,12 +136,13 @@ fn serve(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("{}: {} ({e:#})", errors::RAG_007.code, model_dir.display()))?;
     log::info("RAG", "リランカーを読み込んだ", &[("秒", &format!("{:.2}", t.elapsed().as_secs_f64()))]);
 
-    let open = |name: &'static str, dir: PathBuf, state: PathBuf| {
-        indexing::Index::open(name, dir, state.clone())
+    let open = |name: &'static str, naming: indexing::SourceNaming, dir: PathBuf, state: PathBuf| {
+        indexing::Index::open(name, naming, dir, state.clone())
             .map_err(|e| format!("{}: {} ({e})", errors::RAG_002.code, state.display()))
     };
-    let lib_index = open("LIB", library.clone(), index_dir.clone())?;
-    let shelf_index = open("SHELF", shelf.clone(), index_dir.join("shelf"))?;
+    // libraryは、別のフォルダの同じ名前のファイル(各プロジェクトの memory.md など)を分けるため、パスで名前を付ける
+    let lib_index = open("LIB", indexing::SourceNaming::CategoryPath, library.clone(), index_dir.clone())?;
+    let shelf_index = open("SHELF", indexing::SourceNaming::FileName, shelf.clone(), index_dir.join("shelf"))?;
     let embedder = embed::Embedder::new(embed_port);
 
     // 起動時の同期が終わってからポートを開く(Python版と同じ。待つ側は進み具合のファイルを見る)

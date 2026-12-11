@@ -434,8 +434,9 @@ fn resolve_paths(library: &Path, category: &str, source: &str) -> (String, Strin
     (path.map(|p| display(&p)).unwrap_or_default(), asset.map(|p| display(&p)).unwrap_or_default())
 }
 
-/// カテゴリの下から、ファイル名(source)が一致する実ファイルを探す。memoryの source
-/// (`project/memory.md`)は、カテゴリ直下からの相対パスそのもの。
+/// カテゴリの下から、sourceに当たる実ファイルを探す。libraryの source は、カテゴリのフォルダからの
+/// 相対パス(`project/memory.md`・`project/journal/2026-12-03.md` など)なので、そのまま開く。
+/// `/` を含まない source(カテゴリ直下のファイル、版3より前の索引)は、名前で探す。
 fn resolve_source_path(library: &Path, category: &str, source: &str) -> Option<PathBuf> {
     let root = library.join(category);
     if !root.is_dir() {
